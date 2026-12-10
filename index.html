@@ -145,7 +145,7 @@
 .ml-live #ml_cd{font-size:clamp(26px,7.2vw,46px);font-weight:800;line-height:1;
  letter-spacing:3px;font-variant-numeric:tabular-nums;color:#fff;
  text-shadow:0 0 26px rgba(255,77,109,.45);font-feature-settings:"tnum"}
-.ml-live #ml_cdlab{font-size:11.5px;color:var(--ml-dim);letter-spacing:3px;
+.ml-live #ml_cdlab{font-size:20px;color:var(--ml-dim);letter-spacing:3px;
  margin:0 0 -6px}
 .ml-live #ml_cd.ml-off,.ml-live #ml_cdlab.ml-off{display:none}
 .ml-live #ml_toast{position:absolute;left:50%;bottom:16px;transform:translate(-50%,8px);
@@ -156,12 +156,12 @@
 @media(max-width:560px){
  .ml-live h1.ml-h1{font-size:14px} .ml-live #ml_st{font-size:12px}
  .ml-live .ml-dock button{font-size:12px;padding:10px 6px;min-width:82px}
- .ml-live #ml_cdlab{font-size:10.5px;letter-spacing:2px}
+ .ml-live #ml_cdlab{font-size:20px;letter-spacing:2px}
 }
 </style>
 <div class="ml-live" id="ml_live">
   <div class="ml-wrap">
-    <h1 class="ml-h1">新澳門六合彩 · <span>開獎直播</span></h1>
+    <h1 class="ml-h1"><span> 開獎直播</span></h1>
     <div id="ml_stage">
       <canvas id="ml_v"></canvas>
       <div id="ml_overlay">
@@ -199,7 +199,7 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       cdEl = $('ml_cd'), cdLab = $('ml_cdlab');
   var player = null, ready = false, curLine = 2, curUrlIdx = 0, retryTimer = null,
       bootTimer = null, cdTimer = null, cancelled = false, playing = false,
-      wasPulling = false;
+      wasPulling = false, lastTryAt = 0;
 
   /* 三个时间点：
        PULL 21:32:00 —— 开始持续 GET 拉流（提前 60 秒，此时通常还没推流）
@@ -269,8 +269,18 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     if (cancelled) return;
 
     var canPull = inWindow();
+    var now = nowMs();
+
+    /* 进入窗口立刻拉一次 */
     if (canPull && !wasPulling && ready && !playing && player){ play(curLine, 0, true); }
     wasPulling = canPull;
+
+    /* 兜底守卫：窗口内只要还没画面，距上次尝试满 5 秒就强制再 GET 一次。
+       即使某次请求没抛 error 事件也不会断链 —— 21:32 一直试到 21:35 结束。 */
+    if (canPull && !playing && ready && player && (now - lastTryAt) >= RETRY_MS){
+      if (retryTimer){ clearTimeout(retryTimer); retryTimer = null; }
+      play(curLine, curUrlIdx, true);
+    }
 
     if (playing) return;                    /* 有画面：overlay 已隐藏 */
     if (!canPull){ showCountdown(); return; }   /* 未到点 / 已收播：倒计时 */
@@ -325,6 +335,7 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     curLine = lineIdx; curUrlIdx = urlIdx || 0;
     var line = LINES[lineIdx];
     if (!line) return;
+    lastTryAt = nowMs();          /* 记录本次尝试时刻，供 tick 守卫计算间隔 */
     var url = line.urls[curUrlIdx % line.urls.length];
     setStatus('正在连接 <b>' + line.name + '</b>…<br><span style="color:#8892a8">'
       + url.replace('https://','') + '</span>', true);
