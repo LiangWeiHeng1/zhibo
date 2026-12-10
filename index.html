@@ -142,12 +142,9 @@
 .ml-live .ml-dock button:active{transform:scale(.97)}
 .ml-live .ml-dock button.ml-on{background:linear-gradient(135deg,#ff4d6d,#e0395a);
  color:#fff;border-color:transparent}
-.ml-live #ml_cd{font-size:clamp(26px,7.2vw,46px);font-weight:800;line-height:1;
- letter-spacing:3px;font-variant-numeric:tabular-nums;color:#fff;
- text-shadow:0 0 26px rgba(255,77,109,.45);font-feature-settings:"tnum"}
-.ml-live #ml_cdlab{font-size:20px;color:var(--ml-dim);letter-spacing:3px;
- margin:0 0 -6px}
-.ml-live #ml_cd.ml-off,.ml-live #ml_cdlab.ml-off{display:none}
+.ml-live #ml_info{margin-top:10px;font-size:11px;color:var(--ml-dim);line-height:1.9;
+ background:var(--ml-panel);border:1px solid var(--ml-line);border-radius:10px;padding:9px 12px}
+.ml-live #ml_info b{color:#c8d2e3}
 .ml-live #ml_toast{position:absolute;left:50%;bottom:16px;transform:translate(-50%,8px);
  background:#232a36;border:1px solid var(--ml-line);color:#fff;font-size:12.5px;
  padding:9px 16px;border-radius:999px;opacity:0;pointer-events:none;
@@ -156,17 +153,15 @@
 @media(max-width:560px){
  .ml-live h1.ml-h1{font-size:14px} .ml-live #ml_st{font-size:12px}
  .ml-live .ml-dock button{font-size:12px;padding:10px 6px;min-width:82px}
- .ml-live #ml_cdlab{font-size:20px;letter-spacing:2px}
+ .ml-live #ml_info{font-size:10.5px}
 }
 </style>
 <div class="ml-live" id="ml_live">
   <div class="ml-wrap">
-    <h1 class="ml-h1"><span> 開獎直播</span></h1>
+    <h1 class="ml-h1">新澳門六合彩 · <span>開獎直播</span></h1>
     <div id="ml_stage">
       <canvas id="ml_v"></canvas>
       <div id="ml_overlay">
-        <div id="ml_cdlab" class="ml-cdlab">距開獎 21:33</div>
-        <div id="ml_cd" class="ml-cd">--:--:--</div>
         <div class="ml-spin" id="ml_spin"></div>
         <div id="ml_st">正在初始化播放器…</div>
       </div>
@@ -192,101 +187,20 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
   var NodePlayer = Module.NodePlayer;
   if (typeof NodePlayer !== 'function') { throw new Error('NodePlayer 引擎未导出'); }
 
-  var LINES = [{"name":"線路一","urls":["https://play9289.bdxxgg.com/live/mosixmark.flv","https://play29111.usqlxm.com/live/mosixmark.flv","https://play666.macau-lhc.live/live/mosixmark.flv","https://live-macaujc.com/live/livestream/new.flv"]},{"name":"線路二","urls":["https://play8882.ksrd365.com/live/mosixmark.flv"]},{"name":"線路三","urls":["https://play8398.lianwin88.com/live/mosixmark.flv"]}];
+  var LINES = [{"name":"全部線路","urls":[
+    "https://play9289.bdxxgg.com/live/mosixmark.flv",
+    "https://play29111.usqlxm.com/live/mosixmark.flv",
+    "https://play666.macau-lhc.live/live/mosixmark.flv",
+    "https://live-macaujc.com/live/livestream/new.flv",
+    "https://play8882.ksrd365.com/live/mosixmark.flv",
+    "https://play8398.lianwin88.com/live/mosixmark.flv"
+  ]}];
   var $ = function(id){ return document.getElementById(id); };
   var stage = $('ml_stage'), overlay = $('ml_overlay'), stEl = $('ml_st'),
-      spin = $('ml_spin'), dock = $('ml_dock'),
-      cdEl = $('ml_cd'), cdLab = $('ml_cdlab');
-  var player = null, ready = false, curLine = 2, curUrlIdx = 0, retryTimer = null,
-      bootTimer = null, cdTimer = null, cancelled = false, playing = false,
-      wasPulling = false, lastTryAt = 0;
-
-  /* 三个时间点：
-       PULL 21:32:00 —— 开始持续 GET 拉流（提前 60 秒，此时通常还没推流）
-       OPEN 21:33:00 —— 开奖时刻，倒计时就数到这里
-       END  21:35:00 —— 收播，重新进入倒计时 */
-  var PULL = { h: 21, m: 32, s: 0 },
-      OPEN = { h: 21, m: 33, s: 0 },
-      END  = { h: 21, m: 35, s: 0 };
-  var RETRY_MS = 5000;   /* 窗口内重拉间隔 5 秒（与原版一致，避免高频请求） */
-
-  function atClock(hms, dayOffset){
-    var d = new Date();
-    d.setHours(hms.h, hms.m, hms.s, 0);
-    if (dayOffset) d.setDate(d.getDate() + dayOffset);
-    return d;
-  }
-  function nowMs(){ return new Date().getTime(); }
-  function pullAt(){ return atClock(PULL, 0).getTime(); }
-  function openAt(off){ return atClock(OPEN, off).getTime(); }
-  function endAt(){ return atClock(END, 0).getTime(); }
-
-  /* 可拉流窗口：21:32:00 – 21:35:00 */
-  function inWindow(){
-    var n = nowMs();
-    return n >= pullAt() && n <= endAt();
-  }
-
-  /* 是否已过开奖时刻（21:33:00，倒计时归零点） */
-  function opened(){
-    return nowMs() >= openAt(0);
-  }
-
-  /* 距离倒计时归零（21:33:00）的毫秒数；过了就指向明天 */
-  function msToOpen(){
-    var n = nowMs();
-    if (n <= openAt(0)) return openAt(0) - n;
-    return openAt(1) - n;
-  }
-
-  function fmtLeft(ms){
-    var t = Math.max(0, Math.ceil(ms / 1000));
-    var h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
-    return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m + ':'
-      + (s < 10 ? '0' : '') + s;
-  }
-
-  function showCountdown(){
-    if (cdEl){ cdEl.classList.remove('ml-off'); cdEl.textContent = fmtLeft(msToOpen()); }
-    if (cdLab){ cdLab.classList.remove('ml-off'); cdLab.textContent = '距開獎 21:33 還有'; }
-    if (spin) spin.style.display = 'none';
-    if (stEl) stEl.innerHTML = '';
-    if (overlay) overlay.classList.remove('ml-hide');
-  }
-
-  function showLoading(){
-    if (cdEl) cdEl.classList.add('ml-off');
-    if (cdLab){ cdLab.classList.remove('ml-off'); cdLab.textContent = '直播加載中…'; }
-    if (spin) spin.style.display = '';
-  }
-
-  /* 每 0.5 秒推进：
-     未到 21:32:00  -> 倒计时到 21:33:00
-     21:32–21:33    -> 倒计时继续走，同时后台已在持续 GET
-     21:33–21:35    -> 还没画面则显示「直播加載中」
-     21:35 之后     -> 回到倒计时（指向明天） */
-  function tick(){
-    if (cancelled) return;
-
-    var canPull = inWindow();
-    var now = nowMs();
-
-    /* 进入窗口立刻拉一次 */
-    if (canPull && !wasPulling && ready && !playing && player){ play(curLine, 0, true); }
-    wasPulling = canPull;
-
-    /* 兜底守卫：窗口内只要还没画面，距上次尝试满 5 秒就强制再 GET 一次。
-       即使某次请求没抛 error 事件也不会断链 —— 21:32 一直试到 21:35 结束。 */
-    if (canPull && !playing && ready && player && (now - lastTryAt) >= RETRY_MS){
-      if (retryTimer){ clearTimeout(retryTimer); retryTimer = null; }
-      play(curLine, curUrlIdx, true);
-    }
-
-    if (playing) return;                    /* 有画面：overlay 已隐藏 */
-    if (!canPull){ showCountdown(); return; }   /* 未到点 / 已收播：倒计时 */
-    if (opened()){ showLoading(); return; }     /* 已过 21:33 仍无画面 */
-    showCountdown();                            /* 21:32–21:33：数字继续走 */
-  }
+      spin = $('ml_spin'), dock = $('ml_dock');
+  var player = null, ready = false, curLine = 0, curUrlIdx = 0, retryTimer = null,
+      bootTimer = null, startTimer = null, standbyList = [], standbyTimer = null,
+      frameWatchdog = null, lastFrameAt = 0, frameSeen = false, cancelled = false;
 
   function toast(m){
     var t = $('ml_toast'); if(!t) return;
@@ -301,55 +215,182 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
   }
   function hideOverlay(){ if (overlay) overlay.classList.add('ml-hide'); }
 
+  function inWindow(){
+    /* 源站推流窗口：21:32:00 开流，21:36:00 断流 */
+    var d = new Date(), t = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+    return t >= (21 * 3600 + 32 * 60) && t <= (21 * 3600 + 36 * 60);
+  }
+
   function bind(){
     player.on('start', function(){
-      playing = true;
       setStatus('已连上直播流，正在解码…', true);
       setTimeout(function(){ if (player && ready) hideOverlay(); }, 1200);
     });
     player.on('error', function(e){
-      playing = false;
       var msg = (e && e.msg) ? e.msg : JSON.stringify(e);
       var is404 = String(msg).indexOf('404') >= 0;
-      setStatus((is404 ? '該線路尚未推流' : '连接异常：' + msg)
-        + '<br><span style="color:#8892a8">正在持续重试…</span>', true);
-      scheduleRetry();
+      setStatus('播放失败：' + msg + '<br><span style="color:#8892a8">'
+        + (is404 ? '該線路当前未推流（開獎 21:32–21:36 才有）' : '连接异常，5 秒后自动重连')
+        + '</span>', false);
+      scheduleRetry();   /* 任何错误都重连：非 404 的卡顿/断流也照样 5 秒后重试 */
     });
     player.on('close', function(){
-      playing = false;
-      setStatus('直播已结束', false);
+      setStatus('直播流已结束', false);
       if (inWindow()) scheduleRetry();
     });
+    /* 关键：引擎在缓冲连续空转 connTimeout 秒后会 emit('timeout')，
+       原页面从未监听该事件，所以卡住时毫无反应。这里必须接住。 */
+    player.on('timeout', function(){
+      setStatus('缓冲空转，数据中断<br><span style="color:#8892a8">5 秒后自动重连</span>', false);
+      scheduleRetry();
+    });
+    /* 帧看门狗：200 挂着但画面冻住时，timeout 不会触发，只有这一帧信号能判 */
+    player.on('videoFrame', function(){ lastFrameAt = Date.now(); frameSeen = true; window.__fc = (window.__fc||0)+1; });
+  }
+
+  /* ---- 熱備：主源在播時，後台持續探測其餘源 ---- */
+  function refreshStandby(activeUrl){
+    var urls = LINES[curLine] ? LINES[curLine].urls : [];
+    urls.forEach(function(u){
+      if (u === activeUrl) return;
+      probeOnce(u, 3000).then(function(r){
+        var ok = !!(r && (r.strong || r.ms < 2000));
+        var idx = -1;
+        for (var i = 0; i < standbyList.length; i++){ if (standbyList[i].url === u){ idx = i; break; } }
+        if (ok){
+          if (idx < 0) standbyList.push({url:u, ms:r.ms, strong:r.strong, ts:Date.now()});
+          else { standbyList[idx].ms = r.ms; standbyList[idx].strong = r.strong; standbyList[idx].ts = Date.now(); }
+        } else if (idx >= 0){
+          standbyList.splice(idx, 1);
+        }
+        standbyList.sort(function(x,y){
+          if (x.strong !== y.strong) return x.strong ? -1 : 1;
+          return x.ms - y.ms;
+        });
+      });
+    });
+  }
+
+  /* ---- 帧看门狗：画面 6 秒没有新帧 → 判定冻结 → 切源 ---- */
+  /* ---- 帧看门狗：画面 8 秒没有新帧 → 判定冻结 ----
+     注意：必须先在 videoFrame 回调里见过帧，才启用；否则本环境拿不到帧事件时会无限误判 */
+  function startFrameWatchdog(){
+    if (frameWatchdog) { clearInterval(frameWatchdog); frameWatchdog = null; }
+    lastFrameAt = Date.now();
+    frameWatchdog = setInterval(function(){
+      if (!player) return;
+      if (document.hidden){ lastFrameAt = Date.now(); return; }
+      if (!frameSeen){ lastFrameAt = Date.now(); return; }
+      if (Date.now() - lastFrameAt > 8000){
+        if (frameWatchdog){ clearInterval(frameWatchdog); frameWatchdog = null; }
+        setStatus("畫面凍結<br><span style=\"color:#8892a8\">8 秒無新幀，切換中…</span>", false);
+        scheduleRetry();
+      }
+    }, 1000);
+  }
+
+  function startStandby(activeUrl){
+    if (standbyTimer) { clearInterval(standbyTimer); standbyTimer = null; }
+    refreshStandby(activeUrl);
+    standbyTimer = setInterval(function(){ refreshStandby(activeUrl); }, 5000);   /* 备源巡检：5 秒一轮，与主判定同频 */
+  }
+
+  /* 直接播指定源，不再探测 */
+  function playSpecific(url){
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+    if (!player) return;
+    setStatus("切換到備用源<br><span style=\"color:#8892a8\">" + url.replace("https://","") + "</span>", true);
+    player.stop(); player.clearView(); player.setView("ml_v");
+    startTimer = setTimeout(function(){
+      startTimer = null;
+      try{ player.start(url); toast("備用源接上"); startStandby(url); startFrameWatchdog(); }   /* 切到备源后必须重建巡检，否则 activeUrl 还指着旧源 */
+      catch(e){ setStatus("START 異常：" + e.message, false); }
+    }, 60);
   }
 
   function scheduleRetry(){
-    /* 窗口内持续 GET：每 RETRY_MS 重拉一次，直到真的拿到流并解码 */
     if (retryTimer || !inWindow()) return;
-    retryTimer = setTimeout(function(){
-      retryTimer = null;
-      play(curLine, curUrlIdx, true);
-    }, RETRY_MS);
+    var stand = standbyList.shift();
+    if (stand && stand.url){
+      retryTimer = setTimeout(function(){ retryTimer = null; playSpecific(stand.url); }, 800);
+      return;
+    }
+    retryTimer = setTimeout(function(){ retryTimer = null; play(curLine, curUrlIdx); }, 5000);
   }
 
-  function play(lineIdx, urlIdx, quiet){
-    curLine = lineIdx; curUrlIdx = urlIdx || 0;
+  /* ---- 並發搶佔：同時探測所有源，誰先出流用誰 ---- */
+  function probeOnce(url, timeoutMs){
+    return new Promise(function(resolve){
+      var t0 = Date.now();
+      var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+      var done = false;
+      var timer = setTimeout(function(){
+        if (done) return; done = true;
+        try{ if (ctrl) ctrl.abort(); }catch(e){}
+        resolve(null);
+      }, timeoutMs);
+      fetch(url, {signal: ctrl ? ctrl.signal : undefined, cache: "no-store"})
+        .then(function(r){
+          if (!r.ok){ if(!done){ done = true; clearTimeout(timer); resolve(null); } return; }
+          var ms = Date.now() - t0;
+          if (!r.body || !r.body.getReader){
+            if(!done){ done = true; clearTimeout(timer); resolve({url:url, ms:ms, strong:false}); }
+            return;
+          }
+          var rd = r.body.getReader();
+          return rd.read().then(function(c){
+            if (done) return; done = true; clearTimeout(timer);
+            try{ rd.cancel(); }catch(e){}
+            var v = c.value;
+            var strong = !!(v && v.length >= 3 && v[0] === 0x46 && v[1] === 0x4c && v[2] === 0x56);
+            resolve({url:url, ms:ms, strong:strong});
+          });
+        })
+        .catch(function(){ if(!done){ done = true; clearTimeout(timer); resolve(null); } });
+    });
+  }
+
+  function pickSource(urls, timeoutMs){
+    return new Promise(function(resolve){
+      var settled = false, alive = urls.length, weak = null, weakMs = Infinity;
+      if (!alive) return resolve(null);
+      urls.forEach(function(u){
+        probeOnce(u, timeoutMs).then(function(r){
+          alive--;
+          if (settled) return;
+          if (r && r.strong){ settled = true; resolve(r.url); return; }
+          if (r && r.ms < weakMs){ weakMs = r.ms; weak = r.url; }
+          if (alive === 0){ settled = true; resolve(weak); }
+        });
+      });
+    });
+  }
+
+  function play(lineIdx, urlIdx){
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+    curLine = lineIdx;
     var line = LINES[lineIdx];
     if (!line) return;
-    lastTryAt = nowMs();          /* 记录本次尝试时刻，供 tick 守卫计算间隔 */
-    var url = line.urls[curUrlIdx % line.urls.length];
-    setStatus('正在连接 <b>' + line.name + '</b>…<br><span style="color:#8892a8">'
-      + url.replace('https://','') + '</span>', true);
-    try{
-      if (!player){ toast('播放器尚未就绪'); return; }
-      player.stop(); player.clearView(); player.setView('ml_v');
-      setTimeout(function(){
-        try{
-          player.start(url);
-          if (!quiet) toast('已切换到 ' + line.name);
-        }
-        catch(e){ setStatus('START 异常：' + e.message, false); }
+    if (!player){ toast("播放器尚未就緒"); return; }
+    setStatus("並發探測 <b>" + line.urls.length + "</b> 條源…", true);
+    pickSource(line.urls, 4000).then(function(winner){
+      if (cancelled || !player) return;
+      if (!winner){
+        setStatus("全部源均不可用<br><span style=\"color:#8892a8\">5 秒後重試</span>", false);
+        scheduleRetry();
+        return;
+      }
+      curUrlIdx = line.urls.indexOf(winner);
+      setStatus("已鎖定可用源<br><span style=\"color:#8892a8\">" + winner.replace("https://","") + "</span>", true);
+      player.stop(); player.clearView(); player.setView("ml_v");
+      startTimer = setTimeout(function(){
+        startTimer = null;
+        try{ player.start(winner); toast("已連上 " + winner.replace("https://","").split("/")[0]); startStandby(winner); startFrameWatchdog(); }
+        catch(e){ setStatus("START 異常：" + e.message, false); }
       }, 60);
-    }catch(e){ setStatus('异常：' + e.message, false); }
+    });
   }
 
   function renderDock(){
@@ -360,20 +401,11 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       b.type = 'button';
       b.textContent = L.name;
       if (i === curLine) b.classList.add('ml-on');
-      b.onclick = function(){
-        renderDock();
-        /* 手动切换即视为用户要看，压掉倒计时 */
-        playing = false;
-        play(i, 0);
-      };
+      b.onclick = function(){ renderDock(); play(i, 0); };
       dock.appendChild(b);
     });
   }
   renderDock();
-
-  /* 开播前就摆好倒计时，wasm 初始化不阻塞它 */
-  showCountdown();
-  cdTimer = setInterval(tick, 500);
 
   /* wasm 初始化完成回调（engine 内部通过 window.npAllReady 调用） */
   window.npAllReady = function(){
@@ -385,24 +417,22 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       player.setKeepScreenOn();
       player.setScaleMode(1);
       player.setBufferTime(1000);
-      player.setTimeout(15);
+      player.setTimeout(5);   /* 缓冲空转 5 秒即判定卡住 */
       bind();
-      if (inWindow()){ wasPulling = true; play(curLine, 0, true); }
-      tick();
+      if (inWindow()){
+        setStatus('已就绪，正在连接 <b>' + LINES[curLine].name + '</b>…', true);
+        play(curLine, 0);
+      } else {
+        setStatus('播放器已就绪<br><span style="color:#8892a8">現在不在開獎時段（21:32-21:36）<br>'
+          + '点击下方线路可手动尝试</span>', false);
+      }
     }catch(e){
-      if (cdEl) cdEl.classList.add('ml-off');
-      if (spin) spin.style.display = 'none';
       setStatus('初始化失败：' + e.message, false);
     }
   };
 
   bootTimer = setTimeout(function(){
-    if (ready || cancelled) return;
-    if (cdEl) cdEl.classList.add('ml-off');
-    if (spin) spin.style.display = 'none';
-    if (stEl){
-      stEl.innerHTML = '播放器初始化超时<br><span style="color:#8892a8">wasm 未能启动</span>';
-    }
+    if (!ready) setStatus('播放器初始化超时<br><span style="color:#8892a8">wasm 未能启动</span>', false);
   }, 8000);
 
   window.MacauLive = {
@@ -410,12 +440,12 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     lines: LINES,
     destroy: function(){
       cancelled = true;
-      clearTimeout(bootTimer); clearTimeout(retryTimer); clearInterval(cdTimer);
+      clearTimeout(bootTimer); clearTimeout(retryTimer);
+      if (standbyTimer) { clearInterval(standbyTimer); standbyTimer = null; }
+      if (frameWatchdog) { clearInterval(frameWatchdog); frameWatchdog = null; }
       try{ if (player) { player.stop(); player.clearView(); } }catch(e){}
       player = null;
     },
-    inWindow: inWindow,
-    msToOpen: msToOpen,
     isReady: function(){ return ready; }
   };
 
