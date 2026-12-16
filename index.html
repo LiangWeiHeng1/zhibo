@@ -142,6 +142,8 @@
 .ml-live .ml-dock button:active{transform:scale(.97)}
 .ml-live .ml-dock button.ml-on{background:linear-gradient(135deg,#ff4d6d,#e0395a);
  color:#fff;border-color:transparent}
+.ml-live .ml-dock button.ml-snd.ml-off{color:#8892a8;border-color:#39404e;border-style:dashed}
+.ml-live .ml-dock button.ml-snd{flex:0 0 auto;min-width:0;padding:11px 12px;white-space:nowrap}
 .ml-live #ml_info{margin-top:10px;font-size:11px;color:var(--ml-dim);line-height:1.9;
  background:var(--ml-panel);border:1px solid var(--ml-line);border-radius:10px;padding:9px 12px}
 .ml-live #ml_info b{color:#c8d2e3}
@@ -200,7 +202,11 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       spin = $('ml_spin'), dock = $('ml_dock');
   var player = null, ready = false, curLine = 0, curUrlIdx = 0, retryTimer = null,
       bootTimer = null, startTimer = null, standbyList = [], standbyTimer = null,
-      frameWatchdog = null, lastFrameAt = 0, frameSeen = false, cancelled = false;
+      frameWatchdog = null, lastFrameAt = 0, frameSeen = false, cancelled = false,
+      activeUrl = null;   /* 当前真正接入的那条源；null = 尚未连上 */
+  var KEEPALIVE_MS = 8000;   /* 会话保活：这期间没有任何 start/帧/音频就重连 */
+  var IDLE_RETRY_MS = 5000;  /* 就连不上的情况，重试间隔 */
+  var keepAliveTimer = null, lastAliveAt = 0;
 
   function toast(m){
     var t = $('ml_toast'); if(!t) return;
@@ -214,38 +220,101 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     if (overlay) overlay.classList.remove('ml-hide');
   }
   function hideOverlay(){ if (overlay) overlay.classList.add('ml-hide'); }
+  function alive(){ lastAliveAt = Date.now(); }
+
+  /* 声音开关：兼作首次手势解锁的显式入口。默认开启，不用点也能响 */
+  var soundOn = true;
+  function buildSoundBtn(){
+    var box = $('ml_dock'); if (!box || $('ml_snd')) return;
+    var b = document.createElement('button');
+    b.type = 'button'; b.id = 'ml_snd';
+    b.className = 'ml-snd ml-off';
+    b.textContent = '🔇 未收到音频';
+    b.title = '点一下立即开启声音';
+    b.onclick = function(){
+      soundOn = !soundOn;
+      try{ player.setVolume(soundOn ? 1 : 0); }catch(e){}
+      player.volumeTouched = true;
+      if (soundOn){
+        resumeAudio();
+        b.textContent = audioSeen ? '🔊 有声' : '🔊 已开声音';
+        b.classList.remove('ml-off');
+      } else {
+        b.textContent = '🔇 已静音';
+        b.classList.add('ml-off');
+      }
+    };
+    box.appendChild(b);
+  }
+
+  /* 有声标记：只有真的收到过音频包才显示「有声」，杜绝用假状态糊弄 */
+  var audioSeen = false;
+  function markAudio(){
+    audioSeen = true;
+    if (!soundOn) return;   /* 用户手动静音时别把按钮文字改回"有声" */
+    var b = $('ml_snd'); if (!b) return;
+    b.textContent = '🔊 有声'; b.classList.remove('ml-off');
+  }
+  /* Safari/iOS 单靠 resume() 还出不了声，必须把音量从 0 提到 1 */
+  function resumeAudio(){
+    if (!player) return;
+    try{ player.audioResume(); }catch(e){}
+    try{
+      if (player.volume === 0 && player.volumeTouched !== true){
+        player.setVolume(1);
+        player.volumeTouched = true;
+      }
+    }catch(e){}
+  }
 
   function inWindow(){
     /* 源站推流窗口：21:32:00 开流，21:36:00 断流 */
+    if (activeUrl) return true;   /* 本轮已经连上过：断流、卡住、切源都继续重连 */
+    return hardWindow();
+  }
+  function hardWindow(){
     var d = new Date(), t = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+    /* 硬窗口 21:32–21:36 之外，只要这一轮已经连上过（断流、卡住、切备用源）
+       就继续自动重连。原先只认硬窗口，正是 21:33 断流后彻底不重试的原因。 */
     return t >= (21 * 3600 + 32 * 60) && t <= (21 * 3600 + 36 * 60);
   }
 
   function bind(){
     player.on('start', function(){
+      alive();
       setStatus('已连上直播流，正在解码…', true);
       setTimeout(function(){ if (player && ready) hideOverlay(); }, 1200);
+      resumeAudio();   /* 引擎在 start 里才建 AudioContext，建完必须立刻解挂 */
     });
     player.on('error', function(e){
       var msg = (e && e.msg) ? e.msg : JSON.stringify(e);
       var is404 = String(msg).indexOf('404') >= 0;
+      /* 404 且本轮已结束的时段：不再无限重连死源，状态文字也别再写"5 秒后重连" */
+      var windowClosed = !activeUrl && !hardWindow();
       setStatus('播放失败：' + msg + '<br><span style="color:#8892a8">'
-        + (is404 ? '該線路当前未推流（開獎 21:32–21:36 才有）' : '连接异常，5 秒后自动重连')
+        + (is404 ? '該線路当前未推流（開獎 21:32–21:36 才有）'
+                 : (windowClosed ? '可能已收播，點下方線路可手動再試' : '连接异常，5 秒后自动重连'))
         + '</span>', false);
-      scheduleRetry();   /* 任何错误都重连：非 404 的卡顿/断流也照样 5 秒后重试 */
+      frameSeen = false;   /* 新连接重新等第一帧，别让上一轮的帧事件糊住看门狗 */
+      if (!windowClosed) scheduleRetry();   /* 任何错误都重连；但收播后的 404 不空转 */
     });
     player.on('close', function(){
       setStatus('直播流已结束', false);
+      frameSeen = false;
       if (inWindow()) scheduleRetry();
     });
     /* 关键：引擎在缓冲连续空转 connTimeout 秒后会 emit('timeout')，
        原页面从未监听该事件，所以卡住时毫无反应。这里必须接住。 */
     player.on('timeout', function(){
+      frameSeen = false;
       setStatus('缓冲空转，数据中断<br><span style="color:#8892a8">5 秒后自动重连</span>', false);
       scheduleRetry();
     });
-    /* 帧看门狗：200 挂着但画面冻住时，timeout 不会触发，只有这一帧信号能判 */
-    player.on('videoFrame', function(){ lastFrameAt = Date.now(); frameSeen = true; window.__fc = (window.__fc||0)+1; });
+    /* 帧看门狗：200 挂着但画面冻住时，timeout 不会触发，只有这一帧信号能判。
+       注意必须挂 videoFrame，不是 emit('videoFrame')（引擎里没有这个事件名）。 */
+    player.on('videoFrame', function(){ lastFrameAt = Date.now(); frameSeen = true; alive(); window.__fc = (window.__fc||0)+1; });
+    /* 音频：引擎每收到音频包头会 emit('audioInfo')，这是"真的有声音"的唯一硬证据 */
+    player.on('audioInfo', function(){ alive(); markAudio(); });
   }
 
   /* ---- 熱備：主源在播時，後台持續探測其餘源 ---- */
@@ -273,13 +342,16 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
 
   /* ---- 帧看门狗：画面 6 秒没有新帧 → 判定冻结 → 切源 ---- */
   /* ---- 帧看门狗：画面 8 秒没有新帧 → 判定冻结 ----
-     注意：必须先在 videoFrame 回调里见过帧，才启用；否则本环境拿不到帧事件时会无限误判 */
+     注意：必须先在 videoFrame 回调里见过帧，才启用；否则本环境拿不到帧事件时会无限误判。
+     事件名是 videoFrame，代码里原先写的是 emit('videoFrame')，引擎根本没有这个事件，
+     videoSei 才是另一回事，所以这道看门狗此前等于没装。 */
   function startFrameWatchdog(){
     if (frameWatchdog) { clearInterval(frameWatchdog); frameWatchdog = null; }
     lastFrameAt = Date.now();
+    alive();
     frameWatchdog = setInterval(function(){
       if (!player) return;
-      if (document.hidden){ lastFrameAt = Date.now(); return; }
+      if (document.hidden){ lastFrameAt = Date.now(); alive(); return; }   /* 挂后台不判定，但也不算失联 */
       if (!frameSeen){ lastFrameAt = Date.now(); return; }
       if (Date.now() - lastFrameAt > 8000){
         if (frameWatchdog){ clearInterval(frameWatchdog); frameWatchdog = null; }
@@ -300,8 +372,10 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     if (startTimer) { clearTimeout(startTimer); startTimer = null; }
     if (!player) return;
-    setStatus("切換到備用源<br><span style=\"color:#8892a8\">" + url.replace("https://","") + "</span>", true);
-    player.stop(); player.clearView(); player.setView("ml_v");
+    setStatus("連線至<br><span style=\"color:#8892a8\">" + url.replace("https://","") + "</span>", true);
+    activeUrl = url;   /* 先置位：之后就算断流也会按"会话内"继续重连 */
+    try{ player.stop(); player.clearView(); player.setView("ml_v"); }catch(e){}
+    resumeAudio();     /* 在点击手势进程内解挂，iOS 上必需 */
     startTimer = setTimeout(function(){
       startTimer = null;
       try{ player.start(url); toast("備用源接上"); startStandby(url); startFrameWatchdog(); }   /* 切到备源后必须重建巡检，否则 activeUrl 还指着旧源 */
@@ -310,13 +384,21 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
   }
 
   function scheduleRetry(){
-    if (retryTimer || !inWindow()) return;
+    if (retryTimer || cancelled || !inWindow()) return;
     var stand = standbyList.shift();
     if (stand && stand.url){
       retryTimer = setTimeout(function(){ retryTimer = null; playSpecific(stand.url); }, 800);
       return;
     }
-    retryTimer = setTimeout(function(){ retryTimer = null; play(curLine, curUrlIdx); }, 5000);
+    /* 先退到本线路的其余源，全轮完才回到当前源，避免一直重连同一条死源 */
+    var urls = (LINES[curLine] && LINES[curLine].urls) || [];
+    if (urls.length > 1){
+      curUrlIdx = (curUrlIdx + 1 + urls.length) % urls.length;
+      var next = urls[curUrlIdx];
+      retryTimer = setTimeout(function(){ retryTimer = null; playSpecific(next); }, IDLE_RETRY_MS);
+      return;
+    }
+    retryTimer = setTimeout(function(){ retryTimer = null; play(curLine, curUrlIdx); }, IDLE_RETRY_MS);
   }
 
   /* ---- 並發搶佔：同時探測所有源，誰先出流用誰 ---- */
@@ -378,13 +460,16 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     pickSource(line.urls, 4000).then(function(winner){
       if (cancelled || !player) return;
       if (!winner){
+        if (!activeUrl) activeUrl = line.urls[0] || '';
         setStatus("全部源均不可用<br><span style=\"color:#8892a8\">5 秒後重試</span>", false);
         scheduleRetry();
         return;
       }
       curUrlIdx = line.urls.indexOf(winner);
+      activeUrl = winner;   /* 先置位再启动，保证 start 之前的任何失败也还能重连 */
       setStatus("已鎖定可用源<br><span style=\"color:#8892a8\">" + winner.replace("https://","") + "</span>", true);
-      player.stop(); player.clearView(); player.setView("ml_v");
+      try{ player.stop(); player.clearView(); player.setView("ml_v"); }catch(e){}
+      resumeAudio();   /* 点击线路按钮时仍在手势进程内，这里解挂最有效 */
       startTimer = setTimeout(function(){
         startTimer = null;
         try{ player.start(winner); toast("已連上 " + winner.replace("https://","").split("/")[0]); startStandby(winner); startFrameWatchdog(); }
@@ -401,11 +486,28 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       b.type = 'button';
       b.textContent = L.name;
       if (i === curLine) b.classList.add('ml-on');
-      b.onclick = function(){ renderDock(); play(i, 0); };
+      b.onclick = function(){ activeUrl = L.urls[0] || ''; renderDock(); play(i, 0); };
       dock.appendChild(b);
     });
+    buildSoundBtn();   /* renderDock 会清空 dock，声音按钮必须重建回来 */
   }
   renderDock();
+
+  /* ---- 会话保活：连上过之后，8 秒内毫无动静就重连 ----
+     断流时引擎可能既不 emit('timeout') 也不 emit('close')，靠这一层兜底，
+     避免"停在已连上"的假状态里再也不动。 */
+  function startKeepalive(){
+    if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
+    keepAliveTimer = setInterval(function(){
+      if (!player || !activeUrl) return;
+      if (retryTimer || startTimer) { alive(); return; }   /* 正在重连，别叠加重试 */
+      if (Date.now() - lastAliveAt < KEEPALIVE_MS) return;
+      alive();
+      if (!player.isStart){ playSpecific(activeUrl); return; }   /* 引擎已空闲 → 原源重连 */
+      setStatus("連線無回應<br><span style=\"color:#8892a8\">8 秒無任何信號，自動重連…</span>", false);
+      scheduleRetry();
+    }, 1000);
+  }
 
   /* wasm 初始化完成回调（engine 内部通过 window.npAllReady 调用） */
   window.npAllReady = function(){
@@ -413,14 +515,28 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     ready = true;
     try{
       player = new NodePlayer();
+      /* 引擎默认就是 canvas + WebAudio 解码（isMSE 恒 false，从没调过 useMSE()）。
+         MSE 分支会把 canvas 换成 <video>、音频另走 <video>，更容易没声，这里就维持默认。 */
+      player.volumeTouched = false;
       player.setView('ml_v');
       player.setKeepScreenOn();
       player.setScaleMode(1);
       player.setBufferTime(1000);
       player.setTimeout(5);   /* 缓冲空转 5 秒即判定卡住 */
+      player.setVolume(1);
+      lastAliveAt = Date.now();
       bind();
+      buildSoundBtn();
+      /* wasm 里 AudioContext 只在 start 之后才建，创建它时早就不在手势进程内，
+         浏览器会把状态钉死在 suspended —— 不补这一步就是"有画面没声音"。
+         任何一次点击/触摸/按键都补一次解挂。 */
+      ['pointerdown','touchstart','keydown','click'].forEach(function(t){
+        document.addEventListener(t, resumeAudio, { capture: true, passive: true });
+      });
+      startKeepalive();
       if (inWindow()){
         setStatus('已就绪，正在连接 <b>' + LINES[curLine].name + '</b>…', true);
+        activeUrl = LINES[curLine].urls[0] || '';
         play(curLine, 0);
       } else {
         setStatus('播放器已就绪<br><span style="color:#8892a8">現在不在開獎時段（21:32-21:36）<br>'
@@ -441,8 +557,12 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     destroy: function(){
       cancelled = true;
       clearTimeout(bootTimer); clearTimeout(retryTimer);
+      if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
       if (standbyTimer) { clearInterval(standbyTimer); standbyTimer = null; }
       if (frameWatchdog) { clearInterval(frameWatchdog); frameWatchdog = null; }
+      ['pointerdown','touchstart','keydown','click'].forEach(function(t){
+        document.removeEventListener(t, resumeAudio, { capture: true });
+      });
       try{ if (player) { player.stop(); player.clearView(); } }catch(e){}
       player = null;
     },
