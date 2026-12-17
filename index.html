@@ -1566,6 +1566,8 @@ for (let i = 0; i < cleanedLines.length; i++) {
     let line = cleanedLines[i].trim();
 
     line = line.replaceAll('号', '各');
+line = line.replaceAll('落', '各');
+
 
 const isPureNumber = /^[\d，,、.\s]+$/.test(line);
 const isNumberWithGe = /^[\d，,、.\s]*各[\d，,、.\s]*$/.test(line);
