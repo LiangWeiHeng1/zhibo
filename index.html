@@ -222,15 +222,15 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
   function hideOverlay(){ if (overlay) overlay.classList.add('ml-hide'); }
   function alive(){ lastAliveAt = Date.now(); }
 
-  /* 声音开关：兼作首次手势解锁的显式入口。默认开启，不用点也能响 */
+  /* 声音开关：默认自动开启，无需点击；按钮仅作可选静音切换 */
   var soundOn = true;
   function buildSoundBtn(){
     var box = $('ml_dock'); if (!box || $('ml_snd')) return;
     var b = document.createElement('button');
     b.type = 'button'; b.id = 'ml_snd';
-    b.className = 'ml-snd ml-off';
-    b.textContent = '🔇 未收到音频';
-    b.title = '点一下立即开启声音';
+    b.className = 'ml-snd';
+    b.textContent = '🔊 已开声音';
+    b.title = '声音自动开启，点击可静音';
     b.onclick = function(){
       soundOn = !soundOn;
       try{ player.setVolume(soundOn ? 1 : 0); }catch(e){}
