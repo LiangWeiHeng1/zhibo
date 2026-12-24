@@ -9,24 +9,14 @@ targets:
     platform: iOS
     sources:
       - path: Sources
-    info:
-      path: Sources/Info.plist
-      properties:
-        CFBundleDisplayName: 大港澳
-        CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
-        UILaunchStoryboardName: ""
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-        NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
-        UIStatusBarStyle: UIStatusBarStyleLightContent
-        UIViewControllerBasedStatusBarAppearance: false
-        UILaunchScreen: {}
+        excludes:
+          - Info.plist
     settings:
       base:
+        INFOPLIST_FILE: Sources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.53040.app
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
         ENABLE_BITCODE: NO
         TARGETED_DEVICE_FAMILY: "1"
